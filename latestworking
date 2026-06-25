@@ -1,0 +1,1205 @@
+// maze_visualizer_fixed.cpp
+// Requires SFML (graphics) and the same assets as before.
+// Build example (Linux):
+// g++ maze_visualizer_fixed.cpp -o maze_visualizer -lsfml-graphics -lsfml-window -lsfml-system
+
+#include <SFML/Graphics.hpp>
+#include <vector>
+#include <stack>
+#include <queue>
+#include <ctime>
+#include <iostream>
+#include <algorithm>
+#include <climits>
+#include <limits>
+#include <cmath>
+#include <iomanip>
+#include <sstream>
+#include <map>
+#include <set>
+
+// --- CONSTANTS ---
+const int ROWS = 11;
+const int COLS = 15;
+const int CELL_SIZE = 50;
+const int TOP_BAR_HEIGHT = 80; // increased to avoid text leaking
+const int SCREEN_W = COLS * CELL_SIZE;
+const int SCREEN_H = ROWS * CELL_SIZE + TOP_BAR_HEIGHT;
+const float WALL_THICKNESS = 12.0f;
+
+// UI color
+const sf::Color UI_TEXT_COLOR = sf::Color(255, 215, 0); // gold/yellow like "MAZE VISUALIZER"
+
+// Directions
+const int DX[4] = {0, 1, 0, -1};
+const int DY[4] = {-1, 0, 1, 0};
+
+// --- ENUMS ---
+enum GameState
+{
+    STATE_GENERATING,
+    STATE_PLAYING,
+    STATE_ANALYZING,
+    STATE_GAMEOVER
+};
+
+// --- STRUCTS ---
+struct Point
+{
+    int x, y;
+    bool operator==(const Point &other) const { return x == other.x && y == other.y; }
+    bool operator!=(const Point &other) const { return !(*this == other); }
+    bool operator<(const Point &other) const
+    {
+        if (x != other.x)
+            return x < other.x;
+        return y < other.y;
+    }
+};
+
+struct Cell
+{
+    int x, y;
+    bool visited = false;
+    bool walls[4] = {true, true, true, true}; // Top, Right, Bottom, Left
+    // Visualization State
+    bool onStack = false;
+    bool isHead = false;
+    bool isPath = false;
+    bool isProcessed = false;
+};
+
+// --- COIN CLASS ---
+class Coin
+{
+public:
+    sf::Sprite sprite;
+    bool collected = false;
+    Point gridPos;
+    int numFrames = 6;
+    int frameWidth = 32, frameHeight = 32;
+    int currentFrame = 0;
+    float animationTimer = 0.0f;
+    float timePerFrame = 0.1f;
+
+    Coin() {}
+    Coin(sf::Texture &tex, Point pos)
+    {
+        gridPos = pos;
+        if (tex.getSize().x == 0)
+        {
+            frameWidth = 32;
+            frameHeight = 32;
+        }
+        else
+        {
+            numFrames = 6;
+            frameWidth = tex.getSize().x / numFrames;
+            frameHeight = tex.getSize().y;
+        }
+        sprite.setTexture(tex);
+        sprite.setTextureRect(sf::IntRect(0, 0, frameWidth, frameHeight));
+        float scale = (frameWidth > 0) ? (35.0f / frameWidth) : 1.0f;
+        sprite.setScale(scale, scale);
+        updateSpritePosition();
+    }
+    void updateSpritePosition()
+    {
+        float scaleX = sprite.getScale().x;
+        float scaleY = sprite.getScale().y;
+        float w = frameWidth * scaleX;
+        float h = frameHeight * scaleY;
+        float px = gridPos.x * CELL_SIZE + (CELL_SIZE - w) / 2;
+        float py = gridPos.y * CELL_SIZE + (CELL_SIZE - h) / 2 + TOP_BAR_HEIGHT;
+        sprite.setPosition(px, py);
+    }
+    void update(float dt)
+    {
+        if (collected)
+            return;
+        animationTimer += dt;
+        if (animationTimer >= timePerFrame)
+        {
+            animationTimer = 0.0f;
+            currentFrame = (currentFrame + 1) % numFrames;
+            sprite.setTextureRect(sf::IntRect(currentFrame * frameWidth, 0, frameWidth, frameHeight));
+        }
+    }
+    void draw(sf::RenderWindow &window)
+    {
+        if (!collected)
+            window.draw(sprite);
+    }
+};
+
+// --- MAIN GAME CLASS ---
+class MazeLevel
+{
+private:
+    sf::RenderWindow *window;
+    std::vector<Cell> grid;
+    GameState currentState = STATE_GENERATING;
+
+    // Assets
+    sf::Texture floorTex, wallH, wallV, wallPost, coinTexture;
+    sf::Texture doorClosedTex, doorOpenTex, playerTextures[4];
+    sf::Texture uiBarTex, uiBoxTex, buttonTex;
+    sf::Sprite floorSprite, doorSprite, playerSprite, uiBarSprite, uiBoxSprite, buttonSprite;
+    sf::Sprite resetBtnSprite;
+    sf::Sprite dialogOkSprite;
+
+    // Player State
+    int frameWidth = 86, frameHeight = 122;
+    int currentFrame = 1, numFrames = 3;
+    float animationSpeed = 0.1f, elapsedTime = 0.f;
+    float moveSpeed = 150.f;
+    sf::Vector2f playerPos;
+
+    // UI
+    sf::Font font;
+    sf::Text distText, titleText, gameOverText, btnText, resetText, statusText, okText;
+    sf::Clock gameClock;
+
+    // Logic
+    Point exitGridPos;
+    std::vector<Coin> coins;
+    std::vector<Point> userPath;
+    float totalDistanceTraveled = 0.0f;
+    float optimalDistancePixels = 0.0f;
+    bool doorIsOpen = false;
+    bool gameWon = false;
+
+    // Generation Visualization Vars
+    std::stack<Cell *> genStack;
+    Cell *currentGenCell = nullptr;
+    float genTimer = 0.0f;
+    float genStepTime = 0.03f; // Slower for better visualization
+
+    // Analysis Visualization Vars
+    struct SearchSegment
+    {
+        Point start;
+        Point end;
+        std::vector<Point> visitedOrder;
+        std::vector<Point> finalPath;
+        bool completed = false;
+    };
+    std::queue<SearchSegment> analysisQueue;
+    std::vector<SearchSegment> allSegments;
+    SearchSegment currentSegment;
+    std::vector<Point> accumulatedPath;
+    std::vector<Point> shortestCombinedPath;
+    int vizIndex = 0;
+    float vizTimer = 0.0f;
+    float vizStepTime = 0.05f;
+
+    // Dialog
+    bool dialogVisible = false;
+
+    // Control what to draw at end (only show shortest single path)
+    bool showOnlyShortest = false;
+
+    // Debug
+    bool showHitbox = false;
+
+public:
+    MazeLevel()
+    {
+        window = new sf::RenderWindow(sf::VideoMode(SCREEN_W, SCREEN_H), "DSA Project: Maze Level", sf::Style::Default);
+        window->setFramerateLimit(60);
+
+        // Keep a fixed logical view so world coordinates never change on resize.
+        window->setView(sf::View(sf::FloatRect(0, 0, (float)SCREEN_W, (float)SCREEN_H)));
+
+        grid.resize(ROWS * COLS);
+        for (int y = 0; y < ROWS; y++)
+        {
+            for (int x = 0; x < COLS; x++)
+            {
+                grid[getIndex(x, y)].x = x;
+                grid[getIndex(x, y)].y = y;
+            }
+        }
+
+        loadAssets();
+
+        // Setup Generation
+        std::srand(std::time(nullptr));
+        currentGenCell = &grid[0];
+        currentGenCell->visited = true;
+        currentGenCell->onStack = true;
+        currentGenCell->isHead = true;
+        genStack.push(currentGenCell);
+    }
+
+    ~MazeLevel()
+    {
+        delete window;
+    }
+
+    int getIndex(int x, int y)
+    {
+        if (x < 0 || y < 0 || x >= COLS || y >= ROWS)
+            return -1;
+        return x + y * COLS;
+    }
+
+    // --- LAYOUT HELPERS ---
+    void updateLayout()
+    {
+        // Keep UI elements anchored to logical coordinates (SCREEN_W/SCREEN_H constants).
+        uiBarSprite.setScale((float)SCREEN_W / (font.getInfo().family.empty() ? uiBarTex.getSize().x : uiBarTex.getSize().x),
+                             (float)TOP_BAR_HEIGHT / uiBarTex.getSize().y);
+        titleText.setPosition((float)SCREEN_W / 2 - titleText.getGlobalBounds().width / 2, 10);
+        distText.setPosition(20, 18);
+        statusText.setPosition(20, 45);
+        resetBtnSprite.setPosition((float)SCREEN_W - 100, 10);
+        resetText.setPosition((float)SCREEN_W - 85, 28);
+        buttonSprite.setPosition((float)SCREEN_W / 2, (float)SCREEN_H / 2 + 80);
+        btnText.setPosition(buttonSprite.getPosition().x - btnText.getGlobalBounds().width / 2,
+                            buttonSprite.getPosition().y - btnText.getGlobalBounds().height / 2 - 5);
+        uiBoxSprite.setOrigin(uiBoxTex.getSize().x / 2.0f, uiBoxTex.getSize().y / 2.0f);
+        uiBoxSprite.setPosition((float)SCREEN_W / 2, (float)SCREEN_H / 2);
+        dialogOkSprite.setOrigin(buttonTex.getSize().x / 2.0f, buttonTex.getSize().y / 2.0f);
+        dialogOkSprite.setScale(0.7f, 0.7f);
+        dialogOkSprite.setPosition((float)SCREEN_W / 2, (float)SCREEN_H / 2 + 110); // moved lower
+        okText.setPosition(dialogOkSprite.getPosition().x - okText.getGlobalBounds().width / 2,
+                           dialogOkSprite.getPosition().y - okText.getGlobalBounds().height / 2 - 6);
+        floorSprite.setTextureRect(sf::IntRect(0, 0, SCREEN_W, SCREEN_H - TOP_BAR_HEIGHT));
+        floorSprite.setPosition(0, TOP_BAR_HEIGHT);
+        // Reposition door
+        float dx = exitGridPos.x * CELL_SIZE + (CELL_SIZE - doorSprite.getGlobalBounds().width) / 2;
+        float dy = exitGridPos.y * CELL_SIZE + TOP_BAR_HEIGHT + 2;
+        doorSprite.setPosition(dx, dy);
+        // Reposition coins
+        for (auto &c : coins)
+            c.updateSpritePosition();
+    }
+
+    // --- ASSETS ---
+    void loadAssets()
+    {
+        if (!floorTex.loadFromFile("assets/floor.png"))
+        {
+            sf::RenderTexture rt;
+            rt.create(64, 64);
+            rt.clear(sf::Color(40, 40, 40));
+            rt.display();
+            floorTex = rt.getTexture();
+        }
+        floorTex.setRepeated(true);
+        floorSprite.setTexture(floorTex);
+        floorSprite.setTextureRect(sf::IntRect(0, 0, SCREEN_W, SCREEN_H - TOP_BAR_HEIGHT));
+        floorSprite.setPosition(0, TOP_BAR_HEIGHT);
+
+        wallH.loadFromFile("assets/wall_h.png");
+        wallV.loadFromFile("assets/wall_v.png");
+        wallPost.loadFromFile("assets/wall_post.png");
+        coinTexture.loadFromFile("assets/coin_sheet.png");
+        doorClosedTex.loadFromFile("assets/door_closed.png");
+        doorOpenTex.loadFromFile("assets/door_open.png");
+        doorSprite.setTexture(doorClosedTex);
+        doorSprite.setScale(44.0f / 32.0f, 44.0f / 32.0f);
+
+        playerTextures[0].loadFromFile("assets/upsprite.png");
+        playerTextures[1].loadFromFile("assets/leftsprite.png");
+        playerTextures[2].loadFromFile("assets/downsprite.png");
+        playerTextures[3].loadFromFile("assets/rightsprite.png");
+        if (playerTextures[2].getSize().x == 0 && playerTextures[2].loadFromFile("assets/player.png"))
+            for (int i = 0; i < 4; i++)
+                playerTextures[i] = playerTextures[2];
+        playerSprite.setTexture(playerTextures[2]);
+        playerSprite.setTextureRect(sf::IntRect(frameWidth, 0, frameWidth, frameHeight));
+        playerSprite.setScale(0.35f, 0.35f);
+
+        uiBarTex.loadFromFile("assets/ui_topbar.png");
+        uiBarSprite.setTexture(uiBarTex);
+
+        uiBoxTex.loadFromFile("assets/ui_dialogue.png");
+        uiBoxSprite.setTexture(uiBoxTex);
+
+        buttonTex.loadFromFile("assets/button.png");
+        buttonSprite.setTexture(buttonTex);
+        buttonSprite.setOrigin(buttonTex.getSize().x / 2, buttonTex.getSize().y / 2);
+        buttonSprite.setPosition((float)SCREEN_W / 2, (float)SCREEN_H / 2 + 80);
+
+        // Reset button (top bar)
+        resetBtnSprite.setTexture(buttonTex);
+        resetBtnSprite.setScale(0.6f, 0.7f);
+        resetBtnSprite.setPosition((float)SCREEN_W - 100, 10);
+
+        // Dialog OK sprite (small)
+        dialogOkSprite.setTexture(buttonTex);
+        dialogOkSprite.setScale(0.7f, 0.7f);
+        dialogOkSprite.setOrigin(buttonTex.getSize().x / 2, buttonTex.getSize().y / 2);
+        dialogOkSprite.setPosition((float)SCREEN_W / 2, (float)SCREEN_H / 2 + 110); // moved lower
+
+        if (!font.loadFromFile("fonts/serif_pixel-7.ttf"))
+        {
+            // fallback: keep going without custom font (SFML won't draw without font, but user already had one)
+        }
+
+        titleText.setFont(font);
+        titleText.setCharacterSize(30);
+        titleText.setFillColor(UI_TEXT_COLOR);
+        titleText.setString("MAZE VISUALIZER");
+        titleText.setPosition((float)SCREEN_W / 2 - titleText.getGlobalBounds().width / 2, 10);
+
+        distText.setFont(font);
+        distText.setCharacterSize(20);
+        distText.setFillColor(UI_TEXT_COLOR);
+        distText.setPosition(20, 18);
+
+        statusText.setFont(font);
+        statusText.setCharacterSize(16);
+        statusText.setFillColor(UI_TEXT_COLOR);
+        statusText.setPosition(20, 45);
+
+        gameOverText.setFont(font);
+        gameOverText.setCharacterSize(18);
+        gameOverText.setFillColor(UI_TEXT_COLOR);
+        gameOverText.setPosition((float)SCREEN_W / 2 - 200 / 2, (float)SCREEN_H / 2 - 80);
+
+        btnText.setFont(font);
+        btnText.setCharacterSize(20);
+        btnText.setFillColor(UI_TEXT_COLOR);
+        btnText.setString("NEW MAZE");
+        btnText.setOrigin(btnText.getGlobalBounds().width / 2, btnText.getGlobalBounds().height / 2);
+        btnText.setPosition(buttonSprite.getPosition().x, buttonSprite.getPosition().y - 5);
+
+        resetText.setFont(font);
+        resetText.setCharacterSize(16);
+        resetText.setFillColor(UI_TEXT_COLOR);
+        resetText.setString("RESET");
+        resetText.setPosition((float)SCREEN_W - 85, 28);
+
+        okText.setFont(font);
+        okText.setCharacterSize(18);
+        okText.setFillColor(UI_TEXT_COLOR);
+        okText.setString("OK");
+        okText.setOrigin(okText.getGlobalBounds().width / 2, okText.getGlobalBounds().height / 2);
+        okText.setPosition(dialogOkSprite.getPosition().x, dialogOkSprite.getPosition().y - 6);
+
+        // Ensure logical layout initially
+        updateLayout();
+    }
+
+    void resetCurrentLevel()
+    {
+        playerPos = {(float)CELL_SIZE / 2, (float)CELL_SIZE / 2 + TOP_BAR_HEIGHT};
+        playerSprite.setOrigin(frameWidth / 2, frameHeight / 2);
+        playerSprite.setPosition(playerPos);
+        userPath.clear();
+        userPath.push_back({0, 0});
+        totalDistanceTraveled = 0;
+        for (auto &c : coins)
+            c.collected = false;
+        doorIsOpen = false;
+        doorSprite.setTexture(doorClosedTex);
+        while (!analysisQueue.empty())
+            analysisQueue.pop();
+        accumulatedPath.clear();
+        allSegments.clear();
+        shortestCombinedPath.clear();
+        vizIndex = 0;
+        dialogVisible = false;
+        showOnlyShortest = false;
+        currentState = STATE_PLAYING;
+    }
+
+    // --- GENERATION VISUALIZATION ---
+    void updateMazeGeneration(float dt)
+    {
+        statusText.setString("Generating Maze (Recursive Backtracking)...");
+        genTimer += dt;
+        if (genTimer >= genStepTime)
+        {
+            genTimer = 0;
+            if (genStack.empty())
+            {
+                placeObjects();
+                currentState = STATE_PLAYING;
+                return;
+            }
+            Cell *current = genStack.top();
+            current->isHead = true;
+            std::vector<int> neighbors;
+            int nx[4] = {0, 1, 0, -1};
+            int ny[4] = {-1, 0, 1, 0};
+            for (int i = 0; i < 4; i++)
+            {
+                int idx = getIndex(current->x + nx[i], current->y + ny[i]);
+                if (idx != -1 && !grid[idx].visited)
+                    neighbors.push_back(i);
+            }
+            if (!neighbors.empty())
+            {
+                int nextDir = neighbors[std::rand() % neighbors.size()];
+                int nextIdx = getIndex(current->x + nx[nextDir], current->y + ny[nextDir]);
+                Cell *next = &grid[nextIdx];
+                current->walls[nextDir] = false;
+                next->walls[(nextDir + 2) % 4] = false;
+                current->isHead = false;
+                next->visited = true;
+                next->onStack = true;
+                next->isHead = true;
+                genStack.push(next);
+            }
+            else
+            {
+                current->isHead = false;
+                current->onStack = false;
+                current->isProcessed = true; // Mark as processed for visualization
+                genStack.pop();
+                if (!genStack.empty())
+                    genStack.top()->isHead = true;
+            }
+        }
+    }
+
+    void placeObjects()
+    {
+        // prepare player/exit/coins
+        playerPos = {(float)CELL_SIZE / 2, (float)CELL_SIZE / 2 + TOP_BAR_HEIGHT};
+        playerSprite.setOrigin(frameWidth / 2, frameHeight / 2);
+        playerSprite.setPosition(playerPos);
+        userPath.clear();
+        userPath.push_back({0, 0});
+        exitGridPos = {COLS - 1, ROWS - 1};
+        float dx = exitGridPos.x * CELL_SIZE + (CELL_SIZE - doorSprite.getGlobalBounds().width) / 2;
+        float dy = exitGridPos.y * CELL_SIZE + TOP_BAR_HEIGHT + 2;
+        doorSprite.setPosition(dx, dy);
+        coins.clear();
+        int coinsPlaced = 0;
+        while (coinsPlaced < 3)
+        {
+            int cx = std::rand() % COLS;
+            int cy = std::rand() % ROWS;
+            Point p = {cx, cy};
+            if ((p.x != 0 || p.y != 0) && p != exitGridPos)
+            {
+                bool exists = false;
+                for (auto &c : coins)
+                    if (c.gridPos == p)
+                        exists = true;
+                if (!exists)
+                {
+                    coins.emplace_back(coinTexture, p);
+                    coinsPlaced++;
+                }
+            }
+        }
+        // Update coins positions/layout
+        for (auto &c : coins)
+            c.updateSpritePosition();
+    }
+
+    // --- DIJKSTRA PREPARATION ---
+    SearchSegment prepareDijkstraSegment(Point start, Point end)
+    {
+        SearchSegment seg;
+        seg.start = start;
+        seg.end = end;
+        std::priority_queue<std::pair<int, int>, std::vector<std::pair<int, int>>, std::greater<std::pair<int, int>>> pq;
+        std::vector<int> dist(ROWS * COLS, INT_MAX);
+        std::vector<int> parent(ROWS * COLS, -1);
+        int startIdx = getIndex(start.x, start.y);
+        int endIdx = getIndex(end.x, end.y);
+        dist[startIdx] = 0;
+        pq.push({0, startIdx});
+        while (!pq.empty())
+        {
+            int d = pq.top().first;
+            int u = pq.top().second;
+            pq.pop();
+            if (d > dist[u])
+                continue;
+            seg.visitedOrder.push_back({u % COLS, u / COLS});
+            if (u == endIdx)
+            {
+                int curr = endIdx;
+                while (curr != -1)
+                {
+                    seg.finalPath.push_back({curr % COLS, curr / COLS});
+                    curr = parent[curr];
+                }
+                std::reverse(seg.finalPath.begin(), seg.finalPath.end());
+                // FIXED: Don't add distance here, we'll calculate it properly later
+                break;
+            }
+            int ux = u % COLS;
+            int uy = u / COLS;
+            Cell &cell = grid[u];
+            for (int i = 0; i < 4; i++)
+            {
+                if (!cell.walls[i])
+                {
+                    int nx = ux + DX[i];
+                    int ny = uy + DY[i];
+                    int v = getIndex(nx, ny);
+                    if (v != -1 && dist[u] + 1 < dist[v])
+                    {
+                        dist[v] = dist[u] + 1;
+                        parent[v] = u;
+                        pq.push({dist[v], v});
+                    }
+                }
+            }
+        }
+        return seg;
+    }
+
+    // FIXED: Calculate the actual distance of a path in pixels
+    float calculatePathDistance(const std::vector<Point> &path)
+    {
+        if (path.size() <= 1)
+            return 0.0f;
+        float distance = 0.0f;
+        for (size_t i = 1; i < path.size(); i++)
+        {
+            // Each step between cells is CELL_SIZE pixels
+            distance += CELL_SIZE;
+        }
+        return distance;
+    }
+
+    // FIXED: Find optimal path considering all permutations of coins
+    // FIXED: Find optimal path considering all permutations of coins
+    std::vector<SearchSegment> findOptimalPathWithAllPermutations()
+    {
+        std::vector<Point> targets;
+        for (auto &c : coins)
+            targets.push_back(c.gridPos);
+
+        // Generate all permutations of coin order
+        std::vector<std::vector<Point>> permutations;
+        std::sort(targets.begin(), targets.end());
+        do
+        {
+            permutations.push_back(targets);
+        } while (std::next_permutation(targets.begin(), targets.end()));
+
+        // FIXED: Use proper C++ way for maximum float value
+        float minTotalDistance = std::numeric_limits<float>::max();
+        std::vector<SearchSegment> bestSegments;
+
+        // Try each permutation
+        for (const auto &perm : permutations)
+        {
+            std::vector<SearchSegment> currentSegments;
+            float totalDistance = 0.0f;
+            Point current = {0, 0};
+
+            // From start to first coin, then between coins, then to exit
+            std::vector<Point> pathPoints = perm;
+            pathPoints.push_back(exitGridPos);
+
+            bool validPath = true;
+            for (const Point &target : pathPoints)
+            {
+                SearchSegment seg = prepareDijkstraSegment(current, target);
+                if (seg.finalPath.empty())
+                {
+                    validPath = false;
+                    break;
+                }
+                currentSegments.push_back(seg);
+                totalDistance += calculatePathDistance(seg.finalPath);
+                current = target;
+            }
+
+            if (validPath && totalDistance < minTotalDistance)
+            {
+                minTotalDistance = totalDistance;
+                bestSegments = currentSegments;
+            }
+        }
+
+        optimalDistancePixels = minTotalDistance;
+        return bestSegments;
+    }
+    void startAnalysis()
+    {
+        currentState = STATE_ANALYZING;
+        optimalDistancePixels = 0;
+        while (!analysisQueue.empty())
+            analysisQueue.pop();
+        allSegments.clear();
+        accumulatedPath.clear();
+        shortestCombinedPath.clear();
+        vizIndex = 0;
+        dialogVisible = false;
+        showOnlyShortest = false;
+
+        for (auto &c : coins)
+        {
+            c.collected = false;
+            c.updateSpritePosition();
+        }
+
+        // FIXED: Use the new function that checks all permutations
+        std::vector<SearchSegment> optimalSegments = findOptimalPathWithAllPermutations();
+
+        // Queue up the optimal segments
+        for (const auto &seg : optimalSegments)
+        {
+            analysisQueue.push(seg);
+            allSegments.push_back(seg);
+        }
+
+        // Load first segment if exists
+        if (!analysisQueue.empty())
+        {
+            currentSegment = analysisQueue.front();
+            analysisQueue.pop();
+            vizIndex = 0;
+        }
+    }
+
+    void updateAnalysis(float dt)
+    {
+        statusText.setString("Finding Shortest Path (Dijkstra's Algorithm)...");
+        vizTimer += dt;
+        // keep coins animating during analysis
+        for (auto &c : coins)
+            c.update(dt);
+
+        if (vizTimer > vizStepTime)
+        {
+            vizTimer = 0;
+            vizIndex++;
+            if (vizIndex >= (int)currentSegment.visitedOrder.size())
+            {
+                // Add segment's final path to accumulated path (permanent)
+                for (auto p : currentSegment.finalPath)
+                    accumulatedPath.push_back(p);
+                // Load next segment if any
+                if (!analysisQueue.empty())
+                {
+                    currentSegment = analysisQueue.front();
+                    analysisQueue.pop();
+                    vizIndex = 0;
+                }
+                else
+                {
+                    // All done -> GAMEOVER
+                    currentState = STATE_GAMEOVER;
+                    statusText.setString("Analysis Complete.");
+
+                    // Combine final paths into shortestCombinedPath (single sequence)
+                    shortestCombinedPath.clear();
+                    for (size_t i = 0; i < allSegments.size(); ++i)
+                    {
+                        for (auto &p : allSegments[i].finalPath)
+                        {
+                            if (shortestCombinedPath.empty() || shortestCombinedPath.back() != p)
+                                shortestCombinedPath.push_back(p);
+                        }
+                    }
+
+                    // Turn on the "show only shortest path" mode
+                    showOnlyShortest = true;
+                    // Clear accumulated/intermediate visualization (we will draw only single path)
+                    accumulatedPath.clear();
+                    currentSegment.visitedOrder.clear();
+
+                    // Compute efficiency & show dialog (dialogVisible true)
+                    float efficiency = (totalDistanceTraveled > 0) ? (optimalDistancePixels / totalDistanceTraveled) * 100.0f : 0;
+                    if (efficiency > 100.0f)
+                        efficiency = 100.0f;
+                    gameWon = efficiency >= 90.0f;
+                    std::stringstream ss;
+                    ss << (gameWon ? "VICTORY!" : "GAME OVER") << "\n\n";
+                    ss << "Your Distance: " << (int)totalDistanceTraveled << "\n";
+                    ss << "Optimal: " << (int)optimalDistancePixels << "\n";
+                    ss << "Efficiency: " << std::fixed << std::setprecision(1) << efficiency << "%\n\n";
+                    ss << "Shortest Path Steps: " << shortestCombinedPath.size() << "\n";
+                    ss << (gameWon ? "Pathfinding Master!" : "Too Inefficient.");
+                    gameOverText.setString(ss.str());
+                    dialogVisible = true; // open dialog automatically
+                }
+            }
+        }
+    }
+
+    // --- GAMEPLAY UPDATE ---
+    bool checkCollision(sf::Vector2f newPos)
+    {
+        float hitboxW = 8.0f;
+        float hitboxH = 6.0f;
+        float feetY = newPos.y + 5.0f;
+        float hitboxX = newPos.x - hitboxW / 2;
+        float hitboxY = feetY - hitboxH;
+        sf::FloatRect box(hitboxX, hitboxY, hitboxW, hitboxH);
+        if (newPos.x < 0 || newPos.y < TOP_BAR_HEIGHT || newPos.x > COLS * CELL_SIZE || newPos.y > ROWS * CELL_SIZE + TOP_BAR_HEIGHT)
+            return true;
+        int gx = (int)(newPos.x / CELL_SIZE);
+        int gy = (int)((newPos.y - TOP_BAR_HEIGHT) / CELL_SIZE);
+        for (int cy = gy - 1; cy <= gy + 1; cy++)
+        {
+            for (int cx = gx - 1; cx <= gx + 1; cx++)
+            {
+                int idx = getIndex(cx, cy);
+                if (idx == -1)
+                    continue;
+                Cell &c = grid[idx];
+                float px = c.x * CELL_SIZE;
+                float py = c.y * CELL_SIZE + TOP_BAR_HEIGHT;
+                if (c.walls[0] && box.intersects(sf::FloatRect(px, py, CELL_SIZE, WALL_THICKNESS)))
+                    return true;
+                if (c.walls[1] && box.intersects(sf::FloatRect(px + CELL_SIZE - WALL_THICKNESS, py, WALL_THICKNESS, CELL_SIZE)))
+                    return true;
+                if (c.walls[2] && box.intersects(sf::FloatRect(px, py + CELL_SIZE - WALL_THICKNESS, CELL_SIZE, WALL_THICKNESS)))
+                    return true;
+                if (c.walls[3] && box.intersects(sf::FloatRect(px, py, WALL_THICKNESS, CELL_SIZE)))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    void updatePlaying(float dt)
+    {
+        statusText.setString("Collect 3 coins and reach the exit!");
+        sf::Vector2f move(0.f, 0.f);
+        char movingDir = ' ';
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::W))
+        {
+            move.y = -1;
+            movingDir = 'w';
+        }
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::S))
+        {
+            move.y = 1;
+            movingDir = 's';
+        }
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::A))
+        {
+            move.x = -1;
+            movingDir = 'a';
+        }
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::D))
+        {
+            move.x = 1;
+            movingDir = 'd';
+        }
+
+        // Mouse clicks (map to world coordinates)
+        if (sf::Mouse::isButtonPressed(sf::Mouse::Left))
+        {
+            sf::Vector2i pixel = sf::Mouse::getPosition(*window);
+            sf::Vector2f world = window->mapPixelToCoords(pixel);
+
+            if (resetBtnSprite.getGlobalBounds().contains(world))
+            {
+                resetCurrentLevel();
+                return;
+            }
+        }
+
+        bool moved = false;
+        if (move.x != 0 || move.y != 0)
+        {
+            move.x *= moveSpeed * dt;
+            move.y *= moveSpeed * dt;
+            if (!checkCollision({playerPos.x + move.x, playerPos.y}))
+            {
+                totalDistanceTraveled += std::abs(move.x);
+                playerPos.x += move.x;
+                moved = true;
+            }
+            if (!checkCollision({playerPos.x, playerPos.y + move.y}))
+            {
+                totalDistanceTraveled += std::abs(move.y);
+                playerPos.y += move.y;
+                moved = true;
+            }
+            int gx = (int)(playerPos.x / CELL_SIZE);
+            int gy = (int)((playerPos.y - TOP_BAR_HEIGHT) / CELL_SIZE);
+            if (userPath.empty() || userPath.back().x != gx || userPath.back().y != gy)
+                userPath.push_back({gx, gy});
+            if (movingDir == 'w')
+                playerSprite.setTexture(playerTextures[0]);
+            if (movingDir == 's')
+                playerSprite.setTexture(playerTextures[2]);
+            if (movingDir == 'a')
+                playerSprite.setTexture(playerTextures[1]);
+            if (movingDir == 'd')
+                playerSprite.setTexture(playerTextures[3]);
+            if (moved)
+            {
+                elapsedTime += dt;
+                if (elapsedTime > animationSpeed)
+                {
+                    currentFrame = (currentFrame + 1) % numFrames;
+                    playerSprite.setTextureRect(sf::IntRect(currentFrame * frameWidth, 0, frameWidth, frameHeight));
+                    elapsedTime = 0;
+                }
+            }
+            else
+            {
+                currentFrame = 1;
+                playerSprite.setTextureRect(sf::IntRect(currentFrame * frameWidth, 0, frameWidth, frameHeight));
+            }
+        }
+        else
+        {
+            currentFrame = 1;
+            playerSprite.setTextureRect(sf::IntRect(currentFrame * frameWidth, 0, frameWidth, frameHeight));
+        }
+
+        playerSprite.setPosition(playerPos);
+
+        // Update coin animations while playing
+        for (auto &c : coins)
+            c.update(dt);
+
+        int gx = (int)(playerPos.x / CELL_SIZE);
+        int gy = (int)((playerPos.y - TOP_BAR_HEIGHT) / CELL_SIZE);
+        Point gridPos = {gx, gy};
+        int coinsLeft = 0;
+        for (auto &c : coins)
+        {
+            if (!c.collected)
+            {
+                if (c.gridPos == gridPos)
+                    c.collected = true;
+                else
+                    coinsLeft++;
+            }
+        }
+        if (coinsLeft == 0 && !doorIsOpen)
+        {
+            doorIsOpen = true;
+            doorSprite.setTexture(doorOpenTex);
+        }
+        if (doorIsOpen && gridPos == exitGridPos)
+        {
+            startAnalysis();
+        }
+        distText.setString("Distance: " + std::to_string((int)totalDistanceTraveled));
+    }
+
+    void update()
+    {
+        float dt = gameClock.restart().asSeconds();
+
+        // Poll events separately in run(); but we can still update state here.
+        if (currentState == STATE_GENERATING)
+            updateMazeGeneration(dt);
+        else if (currentState == STATE_PLAYING)
+            updatePlaying(dt);
+        else if (currentState == STATE_ANALYZING)
+            updateAnalysis(dt);
+        else if (currentState == STATE_GAMEOVER)
+        {
+            // allow clicking NEW MAZE centered button or OK while game over (use world coords)
+            if (sf::Mouse::isButtonPressed(sf::Mouse::Left))
+            {
+                sf::Vector2i pixel = sf::Mouse::getPosition(*window);
+                sf::Vector2f world = window->mapPixelToCoords(pixel);
+
+                if (buttonSprite.getGlobalBounds().contains(world))
+                {
+                    // regenerate maze (NEW MAZE)
+                    // reset grid and start generation again
+                    grid.clear();
+                    grid.resize(ROWS * COLS);
+                    for (int i = 0; i < ROWS * COLS; i++)
+                    {
+                        grid[i].x = i % COLS;
+                        grid[i].y = i / COLS;
+                        grid[i].visited = false;
+                        grid[i].onStack = false;
+                        grid[i].isHead = false;
+                        grid[i].isProcessed = false;
+                        grid[i].walls[0] = grid[i].walls[1] = grid[i].walls[2] = grid[i].walls[3] = true;
+                    }
+                    coins.clear();
+                    userPath.clear();
+                    accumulatedPath.clear();
+                    allSegments.clear();
+                    shortestCombinedPath.clear();
+                    while (!analysisQueue.empty())
+                        analysisQueue.pop();
+                    while (!genStack.empty())
+                        genStack.pop();
+                    currentGenCell = &grid[0];
+                    currentGenCell->visited = true;
+                    currentGenCell->onStack = true;
+                    currentGenCell->isHead = true;
+                    genStack.push(currentGenCell);
+                    doorIsOpen = false;
+                    doorSprite.setTexture(doorClosedTex);
+                    totalDistanceTraveled = 0;
+                    optimalDistancePixels = 0;
+                    vizIndex = 0;
+                    dialogVisible = false;
+                    showOnlyShortest = false;
+                    currentState = STATE_GENERATING;
+                    updateLayout();
+                    return;
+                }
+                // OK button in dialog - only hides dialog (does NOT restart)
+                if (dialogVisible && dialogOkSprite.getGlobalBounds().contains(world))
+                {
+                    dialogVisible = false;
+                    return;
+                }
+            }
+        }
+
+        // Allow clicking reset button at any time (top bar)
+        if (sf::Mouse::isButtonPressed(sf::Mouse::Left))
+        {
+            sf::Vector2i pixel = sf::Mouse::getPosition(*window);
+            sf::Vector2f world = window->mapPixelToCoords(pixel);
+            if (resetBtnSprite.getGlobalBounds().contains(world))
+            {
+                resetCurrentLevel();
+                return;
+            }
+        }
+    }
+
+    void render()
+    {
+        window->clear(sf::Color(20, 20, 20));
+
+        // Draw top UI bar
+        window->draw(uiBarSprite);
+        window->draw(titleText);
+        window->draw(distText);
+        window->draw(statusText);
+
+        // Draw reset button (visible while playing)
+        if (currentState == STATE_PLAYING)
+        {
+            window->draw(resetBtnSprite);
+            window->draw(resetText);
+        }
+
+        // Draw floor and maze
+        window->draw(floorSprite);
+
+        sf::RectangleShape cellRect(sf::Vector2f((float)CELL_SIZE, (float)CELL_SIZE));
+
+        if (currentState == STATE_GENERATING)
+        {
+            // IMPROVED: Better maze generation visualization
+            for (const auto &cell : grid)
+            {
+                if (!cell.visited)
+                {
+                    // Unvisited cells - dark
+                    cellRect.setFillColor(sf::Color(30, 30, 30, 200));
+                    cellRect.setPosition((float)cell.x * CELL_SIZE, (float)cell.y * CELL_SIZE + TOP_BAR_HEIGHT);
+                    window->draw(cellRect);
+                }
+                else if (cell.onStack)
+                {
+                    // Cells on stack - blue
+                    cellRect.setFillColor(sf::Color(0, 100, 255, 150));
+                    cellRect.setPosition((float)cell.x * CELL_SIZE, (float)cell.y * CELL_SIZE + TOP_BAR_HEIGHT);
+                    window->draw(cellRect);
+                }
+                else if (cell.isProcessed)
+                {
+                    // Processed cells - light blue
+                    cellRect.setFillColor(sf::Color(100, 150, 255, 100));
+                    cellRect.setPosition((float)cell.x * CELL_SIZE, (float)cell.y * CELL_SIZE + TOP_BAR_HEIGHT);
+                    window->draw(cellRect);
+                }
+
+                if (cell.isHead)
+                {
+                    // Current cell being processed - green
+                    cellRect.setFillColor(sf::Color(0, 255, 0, 180));
+                    cellRect.setPosition((float)cell.x * CELL_SIZE, (float)cell.y * CELL_SIZE + TOP_BAR_HEIGHT);
+                    window->draw(cellRect);
+                }
+            }
+            // draw walls as simple lines / sprites
+            sf::Sprite sH(wallH), sV(wallV), sP(wallPost);
+            for (int i = 0; i < ROWS * COLS; i++)
+            {
+                Cell &c = grid[i];
+                int px = c.x * CELL_SIZE;
+                int py = c.y * CELL_SIZE + TOP_BAR_HEIGHT;
+                sP.setPosition((float)px, (float)py);
+                window->draw(sP);
+                if (c.walls[0])
+                {
+                    sH.setPosition((float)px, (float)py);
+                    sH.setTextureRect(sf::IntRect(0, 0, CELL_SIZE, 12));
+                    window->draw(sH);
+                }
+                if (c.walls[3])
+                {
+                    sV.setPosition((float)px, (float)py);
+                    sV.setTextureRect(sf::IntRect(0, 0, 12, CELL_SIZE));
+                    window->draw(sV);
+                }
+            }
+        }
+        else
+        {
+            // Draw walls and posts
+            window->draw(doorSprite);
+            sf::Sprite sH(wallH), sV(wallV), sP(wallPost);
+            for (int i = 0; i < ROWS * COLS; i++)
+            {
+                Cell &c = grid[i];
+                int px = c.x * CELL_SIZE;
+                int py = c.y * CELL_SIZE + TOP_BAR_HEIGHT;
+                sP.setPosition((float)px, (float)py);
+                window->draw(sP);
+                if (c.walls[0])
+                {
+                    sH.setPosition((float)px, (float)py);
+                    sH.setTextureRect(sf::IntRect(0, 0, CELL_SIZE, 12));
+                    window->draw(sH);
+                }
+                if (c.walls[3])
+                {
+                    sV.setPosition((float)px, (float)py);
+                    sV.setTextureRect(sf::IntRect(0, 0, 12, CELL_SIZE));
+                    window->draw(sV);
+                }
+                if (c.x == COLS - 1 && c.walls[1])
+                {
+                    sV.setPosition((float)px + CELL_SIZE - 12, (float)py);
+                    sV.setTextureRect(sf::IntRect(0, 0, 12, CELL_SIZE));
+                    window->draw(sV);
+                    sP.setPosition((float)px + CELL_SIZE - 12, (float)py);
+                    window->draw(sP);
+                }
+                if (c.y == ROWS - 1 && c.walls[2])
+                {
+                    sH.setPosition((float)px, (float)py + CELL_SIZE - 12);
+                    sH.setTextureRect(sf::IntRect(0, 0, CELL_SIZE, 12));
+                    window->draw(sH);
+                    sP.setPosition((float)px, (float)py + CELL_SIZE - 12);
+                    window->draw(sP);
+                }
+                if (c.x == COLS - 1 && c.y == ROWS - 1)
+                {
+                    sP.setPosition((float)px + CELL_SIZE - 12, (float)py + CELL_SIZE - 12);
+                    window->draw(sP);
+                }
+            }
+        }
+
+        // Draw analysis / user path
+        if (currentState == STATE_ANALYZING || currentState == STATE_GAMEOVER)
+        {
+            if (!showOnlyShortest)
+            {
+                // Draw accumulated (completed) path segments - green
+                cellRect.setFillColor(sf::Color(0, 255, 0, 100));
+                for (auto p : accumulatedPath)
+                {
+                    cellRect.setPosition((float)p.x * CELL_SIZE, (float)p.y * CELL_SIZE + TOP_BAR_HEIGHT);
+                    window->draw(cellRect);
+                }
+                // Draw current flood fill - blue
+                cellRect.setFillColor(sf::Color(0, 50, 200, 100));
+                int limit = (vizIndex < (int)currentSegment.visitedOrder.size()) ? vizIndex : (int)currentSegment.visitedOrder.size();
+                for (int i = 0; i < limit; i++)
+                {
+                    Point p = currentSegment.visitedOrder[i];
+                    cellRect.setPosition((float)p.x * CELL_SIZE, (float)p.y * CELL_SIZE + TOP_BAR_HEIGHT);
+                    window->draw(cellRect);
+                }
+            }
+            // Draw user's path as red dots
+            sf::CircleShape dot(4);
+            dot.setFillColor(sf::Color::Red);
+            for (const auto &p : userPath)
+            {
+                dot.setPosition((float)p.x * CELL_SIZE + 20, (float)p.y * CELL_SIZE + 20 + TOP_BAR_HEIGHT);
+                window->draw(dot);
+            }
+        }
+
+        // Draw coins
+        for (auto &c : coins)
+            c.draw(*window);
+
+        // Draw player (only while playing)
+        if (currentState == STATE_PLAYING)
+            window->draw(playerSprite);
+
+        // IMPROVED: Better shortest path visualization
+        if (!shortestCombinedPath.empty() && showOnlyShortest)
+        {
+            // Draw path as connected lines for better visualization
+            sf::VertexArray pathLines(sf::LinesStrip, shortestCombinedPath.size());
+            for (size_t i = 0; i < shortestCombinedPath.size(); i++)
+            {
+                Point p = shortestCombinedPath[i];
+                pathLines[i].position = sf::Vector2f(
+                    p.x * CELL_SIZE + CELL_SIZE / 2,
+                    p.y * CELL_SIZE + TOP_BAR_HEIGHT + CELL_SIZE / 2);
+                pathLines[i].color = sf::Color(255, 255, 0, 200); // Yellow
+            }
+            window->draw(pathLines);
+
+            // Also draw cells for better visibility
+            cellRect.setFillColor(sf::Color(255, 255, 0, 80));
+            for (auto &p : shortestCombinedPath)
+            {
+                cellRect.setPosition((float)p.x * CELL_SIZE, (float)p.y * CELL_SIZE + TOP_BAR_HEIGHT);
+                window->draw(cellRect);
+            }
+        }
+
+        // Draw GAMEOVER dialog & NEW MAZE button
+        if (currentState == STATE_GAMEOVER)
+        {
+            window->draw(uiBoxSprite);
+            window->draw(gameOverText);
+            window->draw(buttonSprite);
+            window->draw(btnText);
+        }
+
+        // Draw dialog box (for short summary) if visible; it can be closed with OK and OK just hides the dialog.
+        if (dialogVisible)
+        {
+            window->draw(uiBoxSprite);
+            window->draw(gameOverText);
+            window->draw(dialogOkSprite);
+            window->draw(okText);
+        }
+
+        window->display();
+    }
+
+    void run()
+    {
+        while (window->isOpen())
+        {
+            sf::Event e;
+            while (window->pollEvent(e))
+            {
+                if (e.type == sf::Event::Closed)
+                    window->close();
+                else if (e.type == sf::Event::Resized)
+                {
+                    // When resized, keep a fixed logical view so coordinates remain consistent.
+                    window->setView(sf::View(sf::FloatRect(0, 0, (float)SCREEN_W, (float)SCREEN_H)));
+                    updateLayout();
+                }
+            }
+            update();
+            render();
+        }
+    }
+};
+
+int main()
+{
+    MazeLevel game;
+    game.run();
+    return 0;
+}
